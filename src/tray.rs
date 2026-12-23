@@ -8,10 +8,13 @@
 use tray_icon::menu::accelerator::Accelerator;
 #[cfg(target_os = "macos")]
 use tray_icon::menu::accelerator::{Code, Modifiers};
-use tray_icon::menu::{CheckMenuItem, Menu, MenuEvent, MenuItem, PredefinedMenuItem, Submenu};
+use tray_icon::menu::{CheckMenuItem, Menu, MenuEvent, MenuId, MenuItem, PredefinedMenuItem, Submenu};
 use tray_icon::{Icon, TrayIcon, TrayIconBuilder};
 
-use crate::settings::{Hotkey, Leather, LightSide, Mode, Settings, WHIP_GLOSS, WHIP_SIZES};
+use crate::settings::{
+    Behavior, Frequency, Hotkey, Leather, LightSide, Mode, Scene, Settings, Startup, WHIP_GLOSS,
+    WHIP_SIZES,
+};
 use std::cell::Cell;
 
 /// Готовые сочетания хоткея в меню: ⌃⌥, ⌃⇧, ⌥⇧, ⌃⌥⇧.
@@ -32,6 +35,10 @@ pub enum TrayAction {
     Quit,
     /// Режим: паук / игра / просто плеть.
     Mode(crate::settings::Mode),
+    Startup(Startup),
+    Behavior(Behavior),
+    Scene(Scene),
+    StopPreview,
     /// Тон кожи плети (только готовые; свой цвет — в config.toml).
     Leather(crate::settings::Leather),
     /// Сторона света.
@@ -49,11 +56,13 @@ pub struct Tray {
     presets_menu: Submenu,
     presets: Vec<(String, CheckMenuItem)>,
     pause: CheckMenuItem,
-    debug: CheckMenuItem,
+    debug: DebugMenu,
     reload: MenuItem,
     quit: MenuItem,
     /// Радиогруппа режимов.
     modes: Vec<(Mode, CheckMenuItem)>,
+    startups: Vec<(Startup, CheckMenuItem)>,
+    behavior: BehaviorMenu,
     /// Радиогруппа тонов кожи.
     leather_menu: Submenu,
     leathers: Vec<(Leather, CheckMenuItem)>,
@@ -77,7 +86,8 @@ impl Tray {
     pub fn new(presets: &[String], current: &str, debug: bool) -> Result<Self, String> {
         let presets_menu = Submenu::new("Пресет", true);
         let pause = CheckMenuItem::new("Пауза", true, false, None);
-        let debug = CheckMenuItem::new("Отладка", true, debug, None);
+        let debug_menu = Submenu::new("Отладка", true);
+        let debug = DebugMenu::new(&debug_menu, debug)?;
         let reload = MenuItem::new("Перезагрузить пресеты", true, None);
         let quit = MenuItem::new("Выход", true, quit_accelerator());
 
@@ -85,7 +95,7 @@ impl Tray {
         let mode_menu = Submenu::new("Режим", true);
         let modes: Vec<(Mode, CheckMenuItem)> = [
             (Mode::Spider, "Паук"),
-            (Mode::Game, "Игра: попади по пауку"),
+            (Mode::Game, "Паук и плеть"),
             (Mode::Whip, "Просто плеть"),
         ]
         .into_iter()
@@ -95,6 +105,18 @@ impl Tray {
             mode_menu.append(item).map_err(|e| e.to_string())?;
         }
 
+        let startup_menu = Submenu::new("При запуске", true);
+        let startups = check_group(
+            &startup_menu,
+            [
+                (Startup::Spider, "Паук"),
+                (Startup::Game, "Паук и плеть"),
+                (Startup::Whip, "Просто плеть"),
+                (Startup::Last, "Последний использованный режим"),
+            ],
+        )?;
+        let behavior_menu = Submenu::new("Поведение паука", true);
+        let behavior = BehaviorMenu::new(&behavior_menu)?;
         // Плеть: подменю кожи, света, блика, размера и хоткея.
         let whip_menu = Submenu::new("Плеть", true);
         let leather_menu = Submenu::new("Кожа", true);
@@ -160,11 +182,13 @@ impl Tray {
         let menu = Menu::new();
         menu.append_items(&[
             &mode_menu,
+            &startup_menu,
+            &behavior_menu,
             &whip_menu,
             &PredefinedMenuItem::separator(),
             &presets_menu,
             &pause,
-            &debug,
+            &debug_menu,
             &reload,
             &PredefinedMenuItem::separator(),
             &quit,
@@ -191,6 +215,8 @@ impl Tray {
             reload,
             quit,
             modes,
+            startups,
+            behavior,
             leather_menu,
             leathers,
             custom_leather,
@@ -204,6 +230,7 @@ impl Tray {
             custom_shown: Cell::new(false),
         };
         tray.set_presets(presets, current);
+        tray.set_settings(&Settings::default());
         Ok(tray)
     }
 
@@ -230,8 +257,8 @@ impl Tray {
         self.pause.set_checked(on);
     }
 
-    pub fn set_debug(&self, on: bool) {
-        self.debug.set_checked(on);
+    pub fn update_debug(&self, mode: Mode, paused: bool, busy: bool, playing: bool) {
+        self.debug.update(mode, paused, busy, playing);
     }
 
     /// Разбирает событие меню. Check-пункты переключает сама muda (macOS и Windows),
@@ -241,8 +268,8 @@ impl Tray {
         if id == self.pause.id() {
             return Some(TrayAction::Pause(self.pause.is_checked()));
         }
-        if id == self.debug.id() {
-            return Some(TrayAction::Debug(self.debug.is_checked()));
+        if let Some(action) = self.debug.action(id) {
+            return Some(action);
         }
         if id == self.reload.id() {
             return Some(TrayAction::Reload);
@@ -254,6 +281,12 @@ impl Tray {
         // сразу выставляем одну галочку у нажатого.
         if let Some(m) = pick(&self.modes, id) {
             return Some(TrayAction::Mode(m));
+        }
+        if let Some(startup) = pick(&self.startups, id) {
+            return Some(TrayAction::Startup(startup));
+        }
+        if let Some(behavior) = self.behavior.action(id) {
+            return Some(TrayAction::Behavior(behavior));
         }
         if let Some(l) = pick(&self.leathers, id) {
             self.show_custom_leather(None);
@@ -357,7 +390,7 @@ fn glyph_icon(outlined: bool) -> Icon {
 }
 
 /// Если `id` из группы — отмечает только его и возвращает значение.
-fn pick<T: Clone>(group: &[(T, CheckMenuItem)], id: &tray_icon::menu::MenuId) -> Option<T> {
+fn pick<T: Clone>(group: &[(T, CheckMenuItem)], id: &MenuId) -> Option<T> {
     let value = group.iter().find(|(_, item)| id == item.id())?.0.clone();
     for (_, item) in group {
         item.set_checked(id == item.id());
@@ -365,10 +398,239 @@ fn pick<T: Clone>(group: &[(T, CheckMenuItem)], id: &tray_icon::menu::MenuId) ->
     Some(value)
 }
 
+fn check_group<T, S: AsRef<str>>(
+    menu: &Submenu,
+    choices: impl IntoIterator<Item = (T, S)>,
+) -> Result<Vec<(T, CheckMenuItem)>, String> {
+    choices
+        .into_iter()
+        .map(|(value, label)| {
+            let item = CheckMenuItem::new(label, true, false, None);
+            menu.append(&item).map_err(|e| e.to_string())?;
+            Ok((value, item))
+        })
+        .collect()
+}
+
+fn set_selected<T: PartialEq>(group: &[(T, CheckMenuItem)], selected: T) {
+    for (value, item) in group {
+        item.set_checked(*value == selected);
+    }
+}
+
+struct DebugMenu {
+    header: MenuItem,
+    scenes: Vec<(Scene, MenuItem)>,
+    repeat: MenuItem,
+    stop: MenuItem,
+    guides: CheckMenuItem,
+    last: Cell<Option<Scene>>,
+    hint: Cell<Option<&'static str>>,
+    playing: Cell<bool>,
+}
+
+impl DebugMenu {
+    fn new(menu: &Submenu, guides: bool) -> Result<Self, String> {
+        let header = MenuItem::new("Запустить анимацию", false, None);
+        menu.append(&header).map_err(|e| e.to_string())?;
+        let mut scenes = Vec::new();
+        for (scene, label) in [
+            (Scene::Walk, "Прогулка"),
+            (Scene::Trail, "Оставить нить"),
+            (Scene::Bridge, "Соединить точки нитью"),
+            (Scene::Corner, "Сплести паутину в углу"),
+            (Scene::Descend, "Спуститься на нити"),
+            (Scene::Hang, "Повиснуть и раскачиваться"),
+            (Scene::Night, "Ночная сценка Fap Fap"),
+            (Scene::Hunt, "Охота на красный цвет"),
+        ] {
+            let item = MenuItem::new(label, true, None);
+            menu.append(&item).map_err(|e| e.to_string())?;
+            scenes.push((scene, item));
+        }
+
+        let repeat = MenuItem::new("Повторить последнюю", false, None);
+        let stop = MenuItem::new("Остановить анимацию", false, None);
+        let guides = CheckMenuItem::new("Показать цели лапок и радиус курсора", true, guides, None);
+        menu.append_items(&[
+            &PredefinedMenuItem::separator(),
+            &repeat,
+            &stop,
+            &PredefinedMenuItem::separator(),
+            &guides,
+        ])
+        .map_err(|e| e.to_string())?;
+        Ok(Self {
+            header,
+            scenes,
+            repeat,
+            stop,
+            guides,
+            last: Cell::new(None),
+            hint: Cell::new(None),
+            playing: Cell::new(false),
+        })
+    }
+
+    fn update(&self, mode: Mode, paused: bool, busy: bool, playing: bool) {
+        let hint = if mode == Mode::Whip {
+            Some("Выберите режим с пауком")
+        } else if paused {
+            Some("Снимите паузу для запуска")
+        } else if busy {
+            Some("Дождитесь окончания удара или отпустите плеть")
+        } else {
+            None
+        };
+        // Не обращаемся к нативному меню на каждом кадре.
+        if self.playing.replace(playing) != playing {
+            self.stop.set_enabled(playing);
+        }
+        if self.hint.replace(hint) == hint {
+            return;
+        }
+        self.header.set_text(hint.unwrap_or("Запустить анимацию"));
+        for (_, item) in &self.scenes {
+            item.set_enabled(hint.is_none());
+        }
+        self.repeat.set_enabled(hint.is_none() && self.last.get().is_some());
+    }
+
+    fn action(&self, id: &MenuId) -> Option<TrayAction> {
+        if id == self.guides.id() {
+            return Some(TrayAction::Debug(self.guides.is_checked()));
+        }
+        if id == self.stop.id() && self.stop.is_enabled() {
+            return Some(TrayAction::StopPreview);
+        }
+        if id == self.repeat.id() && self.repeat.is_enabled() {
+            return self.last.get().map(TrayAction::Scene);
+        }
+        let (scene, item) = self.scenes.iter().find(|(_, item)| id == item.id())?;
+        if !item.is_enabled() {
+            return None;
+        }
+        self.last.set(Some(*scene));
+        self.repeat.set_enabled(true);
+        Some(TrayAction::Scene(*scene))
+    }
+}
+
+struct NumberMenu {
+    menu: Submenu,
+    label: &'static str,
+    unit: &'static str,
+    choices: Vec<(u32, CheckMenuItem)>,
+}
+
+impl NumberMenu {
+    fn new(label: &'static str, unit: &'static str, choices: &[u32]) -> Result<Self, String> {
+        let menu = Submenu::new(label, true);
+        let choices = check_group(&menu, choices.iter().map(|&n| (n, format!("{n}{unit}"))))?;
+        Ok(Self { menu, label, unit, choices })
+    }
+
+    fn set(&self, n: u32) {
+        self.menu.set_text(format!("{} ({}{})", self.label, n, self.unit));
+        set_selected(&self.choices, n);
+    }
+}
+
+struct BehaviorMenu {
+    current: Cell<Behavior>,
+    walk: CheckMenuItem,
+    walk_after: NumberMenu,
+    webs: CheckMenuItem,
+    web_after: NumberMenu,
+    red: CheckMenuItem,
+    red_percent: NumberMenu,
+    night: CheckMenuItem,
+    frequencies: Vec<(Frequency, CheckMenuItem)>,
+}
+
+impl BehaviorMenu {
+    fn new(menu: &Submenu) -> Result<Self, String> {
+        let walk = CheckMenuItem::new("Прогулки", true, false, None);
+        let walk_after = NumberMenu::new("Бездействие до прогулки", " с", &[30, 60, 120, 300])?;
+        let webs = CheckMenuItem::new("Плетение паутины", true, false, None);
+        let web_after = NumberMenu::new("Бездействие до плетения", " с", &[60, 120, 180, 300, 600])?;
+        let red = CheckMenuItem::new("Реакция на красный цвет экрана", true, false, None);
+        let red_percent = NumberMenu::new("Порог красного", "%", &[2, 4, 8, 15, 25])?;
+        let night = CheckMenuItem::new("Ночная сценка Fap Fap", true, false, None);
+        let frequency_menu = Submenu::new("Частота событий", true);
+        let frequencies = check_group(
+            &frequency_menu,
+            [
+                (Frequency::Low, "Низкая"),
+                (Frequency::Medium, "Средняя"),
+                (Frequency::High, "Высокая"),
+            ],
+        )?;
+        menu.append_items(&[
+            &walk,
+            &walk_after.menu,
+            &webs,
+            &web_after.menu,
+            &PredefinedMenuItem::separator(),
+            &red,
+            &red_percent.menu,
+            &night,
+            &frequency_menu,
+        ])
+        .map_err(|e| e.to_string())?;
+        Ok(Self {
+            current: Cell::new(Behavior::default()),
+            walk,
+            walk_after,
+            webs,
+            web_after,
+            red,
+            red_percent,
+            night,
+            frequencies,
+        })
+    }
+
+    fn set(&self, behavior: Behavior) {
+        self.current.set(behavior);
+        self.walk.set_checked(behavior.walk);
+        self.walk_after.set(behavior.walk_after);
+        self.webs.set_checked(behavior.webs);
+        self.web_after.set(behavior.web_after);
+        self.red.set_checked(behavior.red);
+        self.red_percent.set(behavior.red_percent);
+        self.night.set_checked(behavior.night);
+        set_selected(&self.frequencies, behavior.frequency);
+    }
+
+    fn action(&self, id: &MenuId) -> Option<Behavior> {
+        let mut behavior = self.current.get();
+        if id == self.walk.id() {
+            behavior.walk = self.walk.is_checked();
+        } else if id == self.webs.id() {
+            behavior.webs = self.webs.is_checked();
+        } else if id == self.red.id() {
+            behavior.red = self.red.is_checked();
+        } else if id == self.night.id() {
+            behavior.night = self.night.is_checked();
+        } else if let Some(after) = pick(&self.walk_after.choices, id) {
+            behavior.walk_after = after;
+        } else if let Some(after) = pick(&self.web_after.choices, id) {
+            behavior.web_after = after;
+        } else if let Some(percent) = pick(&self.red_percent.choices, id) {
+            behavior.red_percent = percent;
+        } else {
+            behavior.frequency = pick(&self.frequencies, id)?;
+        }
+        Some(behavior)
+    }
+}
+
 impl Tray {
-    /// Отметить текущие режим, кожу, свет, блик, размер и хоткей в меню. Вызывать сразу после `new`
-    /// и после каждого изменения настроек.
+    /// Отразить настройки приложения в меню.
     pub fn set_settings(&self, s: &Settings) {
+        self.behavior.set(s.behavior);
+        set_selected(&self.startups, s.startup);
         for (m, item) in &self.modes {
             item.set_checked(*m == s.mode);
         }

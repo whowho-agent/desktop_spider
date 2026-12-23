@@ -85,6 +85,27 @@ pub fn cursor_position(_window: &Window) -> Vec2 {
 /// На macOS размер окна в точках не меняется со сменой scale factor — winit всё делает сам.
 pub fn on_scale_factor_changed(_window: &Window, _writer: &mut InnerSizeWriter) {}
 
+pub fn local_hour() -> u8 {
+    // SAFETY: time initializes the timestamp and localtime_r writes to the provided storage.
+    unsafe {
+        let now = libc::time(std::ptr::null_mut());
+        let mut local = std::mem::MaybeUninit::uninit();
+        if libc::localtime_r(&now, local.as_mut_ptr()).is_null() {
+            // Без достоверного времени ночные события отключены.
+            return 12;
+        }
+        local.assume_init().tm_hour as u8
+    }
+}
+
+pub fn request_red_access() {
+    use objc2_core_graphics::{CGPreflightScreenCaptureAccess, CGRequestScreenCaptureAccess};
+
+    if !CGPreflightScreenCaptureAccess() {
+        let _ = CGRequestScreenCaptureAccess();
+    }
+}
+
 // --- Плеть ---
 //
 // W0 (Darwin 25): `CGEventSourceFlagsState` и `CGEventSourceKeyState` работают без

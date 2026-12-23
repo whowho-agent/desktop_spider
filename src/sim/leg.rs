@@ -35,8 +35,10 @@ pub struct Leg {
     pub state: LegState,
     pub foot: Vec2,
     pub ideal: Vec2,
+    grip: Option<Vec2>,
     /// Суставы от бедра до ступни (N+1 точек); последний — достижимая ступня.
     pub joints: Vec<Vec2>,
+    previous: Vec<Vec2>,
     /// Шаблон выгиба (дуга) этого кадра, тот же размер, что `joints`.
     templ: Vec<Vec2>,
 }
@@ -57,7 +59,9 @@ impl Leg {
             state: LegState::Planted { foot: Vec2::ZERO },
             foot: Vec2::ZERO,
             ideal: Vec2::ZERO,
+            grip: None,
             joints: vec![Vec2::ZERO; lp.segments.len() + 1],
+            previous: Vec::new(),
             templ: vec![Vec2::ZERO; lp.segments.len() + 1],
         };
         leg.ideal = leg.compute_ideal(body, lp);
@@ -65,7 +69,16 @@ impl Leg {
         leg.state = LegState::Planted { foot: leg.ideal };
         // Первый кадр: суставы сразу ставим в шаблон выгиба.
         leg.solve(body, lp, 1.0);
+        leg.snapshot();
         leg
+    }
+
+    pub fn snapshot(&mut self) {
+        self.previous.clone_from(&self.joints);
+    }
+
+    pub fn joint_at(&self, index: usize, alpha: f32) -> Vec2 {
+        self.previous[index].lerp(self.joints[index], alpha)
     }
 
     pub fn hip(&self, body: &Body) -> Vec2 {
@@ -100,6 +113,7 @@ impl Leg {
 
     /// То же, но длительность шага умножена на `step_scale` (на быстром бегстве < 1).
     pub fn update_scaled(&mut self, dt: f32, body: &Body, lp: &LegParams, step_scale: f32) {
+        self.grip = None;
         self.ideal = self.compute_ideal(body, lp);
         if step_scale < 1.0 {
             // Быстрее обычного (бегство, уворот): упреждение не должно уводить идеал за досягаемость.
@@ -130,18 +144,44 @@ impl Leg {
     /// Поджатая нога (оглушение, захлёст): ступня тянется к точке у тела, `wiggle` —
     /// поворот этой точки вокруг бедра (дрыгание), рад. Ступня всегда в досягаемости.
     pub fn update_curled(&mut self, dt: f32, body: &Body, lp: &LegParams, wiggle: f32) {
-        self.ideal = self.compute_ideal(body, lp);
         let hip = self.hip(body);
         let dir = body.forward().rotate(self.rest_dir).rotate(Vec2::from_angle(wiggle * self.bend));
         let reach: f32 = lp.segments.iter().sum();
         let curled = hip + dir * (lp.rest_dist * CURL_DIST).min(reach * 0.6);
+        self.update_posed(dt, body, lp, curled);
+        self.ideal = self.compute_ideal(body, lp);
+    }
+
+    /// Цель лапки в стойке, без упреждения походки.
+    pub fn posed_target(&self, body: &Body, lp: &LegParams, extension: f32, swing: f32) -> Vec2 {
+        let dir = body.forward().rotate(self.rest_dir).rotate(Vec2::from_angle(swing));
+        self.hip(body) + dir * (lp.rest_dist * extension)
+    }
+
+    pub fn update_posed(&mut self, dt: f32, body: &Body, lp: &LegParams, target: Vec2) {
+        self.grip = None;
+        self.approach_target(dt, body, lp, target);
+    }
+
+    pub fn update_gripped(&mut self, dt: f32, body: &Body, lp: &LegParams, target: Vec2) {
+        if let Some(previous) = self.grip.replace(target) {
+            self.foot += target - previous;
+        }
+        self.approach_target(dt, body, lp, target);
+    }
+
+    fn approach_target(&mut self, dt: f32, body: &Body, lp: &LegParams, target: Vec2) {
+        self.ideal = target;
+        let hip = self.hip(body);
+        let reach: f32 = lp.segments.iter().sum();
         let k = 1.0 - (-CURL_RATE * dt).exp();
-        let mut foot = self.foot.lerp(curled, k);
+        let mut foot = self.foot.lerp(target, k);
+        // Лапка касается неподвижной рукояти точно, без бесконечной асимптоты.
+        if foot.distance_squared(target) < 0.01 {
+            foot = target;
+        }
         // Тело могли телепортировать — не даём ноге вытянуться за предел.
         foot = hip + (foot - hip).clamp_length_max(reach * 0.95);
-        if !foot.is_finite() {
-            foot = curled;
-        }
         self.foot = foot;
         self.state = LegState::Planted { foot };
         self.solve(body, lp, 1.0 - (-POLE_RATE * dt).exp());

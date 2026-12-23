@@ -1,6 +1,6 @@
 [package]
 name = "desktop_spider"
-version = "0.2.3"
+version = "0.3.0"
 edition = "2021"
 
 [dependencies]
@@ -15,14 +15,40 @@ notify = "8.2.0"
 tray-icon = "0.26.1"
 
 [target.'cfg(target_os = "macos")'.dependencies]
+block2 = "0.6"
+libc = "0.2"
 objc2 = "0.6"
 objc2-app-kit = "0.3"
+objc2-core-foundation = { version = "0.3", default-features = false, features = [
+    "std",
+    "CFData",
+    "CFString",
+    "CFCGTypes",
+] }
+objc2-core-graphics = { version = "0.3", default-features = false, features = [
+    "std",
+    "CGColorSpace",
+    "CGContext",
+    "CGDataProvider",
+    "CGDirectDisplay",
+    "CGImage",
+    "CGWindow",
+] }
 objc2-foundation = "0.3"
+objc2-screen-capture-kit = { version = "0.3", default-features = false, features = [
+    "std",
+    "block2",
+    "objc2-core-graphics",
+    "SCShareableContent",
+    "SCStream",
+] }
 
 # Версии совпадают с теми, что уже тянут winit (windows-sys 0.52) и wgpu-hal (windows 0.58).
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.52", features = [
     "Win32_Foundation",
+    "Win32_Graphics_Gdi",
+    "Win32_System_SystemInformation",
     "Win32_UI_Input_KeyboardAndMouse",
     "Win32_UI_WindowsAndMessaging",
 ] }

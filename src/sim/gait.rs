@@ -28,7 +28,13 @@ fn can_step(legs: &[Leg], i: usize) -> bool {
 
 /// Решает, какие стоящие ноги начинают шаг в этом тике.
 /// `order` — переиспользуемый буфер, чтобы тик не аллоцировал.
-pub fn plan_steps(legs: &mut [Leg], body: &Body, lp: &LegParams, order: &mut Vec<usize>) {
+pub fn plan_steps(
+    legs: &mut [Leg],
+    body: &Body,
+    lp: &LegParams,
+    order: &mut Vec<usize>,
+    posed_pair: Option<usize>,
+) {
     let threshold = if body.vel.length() < SETTLE_SPEED {
         lp.settle_threshold
     } else {
@@ -37,7 +43,7 @@ pub fn plan_steps(legs: &mut [Leg], body: &Body, lp: &LegParams, order: &mut Vec
     let reach = lp.segments.iter().sum::<f32>() * 0.98;
 
     order.clear();
-    order.extend((0..legs.len()).filter(|&i| !legs[i].is_stepping()));
+    order.extend((0..legs.len()).filter(|&i| Some(i / 2) != posed_pair && !legs[i].is_stepping()));
     // Сначала самые отставшие; sort_unstable не аллоцирует.
     order.sort_unstable_by(|&a, &b| legs[b].error().total_cmp(&legs[a].error()));
 

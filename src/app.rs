@@ -20,10 +20,12 @@ use crate::world::World;
 const STEP: f32 = 1.0 / 120.0;
 /// Не догоняем больше этого после подвисаний (сон, перетаскивание и т.п.).
 const MAX_FRAME_DT: f32 = 0.1;
-/// Курсор стоит дольше этого → паук почти наверняка тоже стоит, рендер в idle.
+/// Не переключать частоту посреди короткой остановки паука или мыши.
 const IDLE_AFTER: Duration = Duration::from_millis(1500);
-/// Частота кадров в idle (заодно частота опроса курсора).
+/// Экономная перерисовка только в покое. Ввод проверяем чаще.
 const IDLE_TICK: Duration = Duration::from_micros(1_000_000 / 15);
+const INPUT_TICK: Duration = Duration::from_micros(1_000_000 / 60);
+const RED_INTERVAL: Duration = Duration::from_secs(15);
 /// На паузе кадров нет, но раз в полсекунды проверяем изменения пресетов.
 const PAUSED_TICK: Duration = Duration::from_millis(500);
 
@@ -57,6 +59,8 @@ struct State {
     cursor: Vec2,
     last_move: Instant,
     next_idle_tick: Instant,
+    next_red: Instant,
+    next_clock: Instant,
 
     settings: Settings,
     /// Ввод плети: `held` — хоткей зажат (и режим не «Паук»), кнопки — из событий окна при захвате.
@@ -76,8 +80,7 @@ impl ApplicationHandler<UserEvent> for App {
         renderer.resize(window.inner_size(), window.scale_factor());
 
         let mut settings = Settings::load();
-        // При запуске всегда «Просто плеть»; режим можно сменить в меню на время работы.
-        settings.mode = Mode::Whip;
+        settings.mode = settings.startup.resolve(settings.mode);
         let mut name = std::env::var("SPIDER_PRESET")
             .ok()
             .or_else(|| Some(settings.preset.clone()).filter(|p| !p.is_empty()))
@@ -91,6 +94,10 @@ impl ApplicationHandler<UserEvent> for App {
         let cursor = platform::cursor_position(&window);
         let mut world = World::new(&preset, settings.mode, settings.whip_leather, settings.whip_light, settings.whip_size, cursor);
         world.set_bounds(logical_size(&window));
+        world.director.configure(settings.behavior);
+        let seed = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default().subsec_nanos();
+        world.director.seed(seed);
         let debug = std::env::var_os("SPIDER_DEBUG").is_some();
 
         // Меню-бар / трей: только на главном потоке после старта цикла, т.е. здесь.
@@ -119,12 +126,15 @@ impl ApplicationHandler<UserEvent> for App {
             cursor,
             last_move: now,
             next_idle_tick: now,
+            next_red: now + RED_INTERVAL,
+            next_clock: now,
             settings,
             input: WhipInput::default(),
         });
         if let Some(s) = self.state.as_mut() {
             s.apply_lighting();
             s.show_score();
+            s.update_debug_menu();
         }
     }
 
@@ -133,12 +143,16 @@ impl ApplicationHandler<UserEvent> for App {
         match event {
             WindowEvent::CloseRequested => event_loop.exit(),
             WindowEvent::Resized(size) => {
+                s.reset_capture_timer();
                 s.renderer.resize(size, s.window.scale_factor());
                 s.world.set_bounds(logical_size(&s.window));
             }
             WindowEvent::ScaleFactorChanged { scale_factor, mut inner_size_writer } => {
                 platform::on_scale_factor_changed(&s.window, &mut inner_size_writer);
-                s.renderer.resize(s.window.inner_size(), scale_factor)
+                s.reset_capture_timer();
+                s.renderer.resize(s.window.inner_size(), scale_factor);
+                let size = s.window.inner_size().to_logical::<f32>(scale_factor);
+                s.world.set_bounds(Vec2::new(size.width, size.height));
             }
             // Кнопки приходят, только пока оверлей захватывает мышь (хоткей плети зажат).
             WindowEvent::MouseInput { state, button, .. } if s.input.held => {
@@ -178,15 +192,36 @@ impl ApplicationHandler<UserEvent> for App {
             }
             TrayAction::Pause(on) => {
                 s.paused = on;
+                s.reset_capture_timer();
+                s.next_clock = Instant::now();
                 if let Some(t) = &s.tray {
                     t.set_paused(on);
                 }
-                // После паузы не догоняем пропущенное время.
+                // Сохраняем долю шага для неподвижного кадра, время паузы не догоняем.
                 s.last = Instant::now();
-                s.acc = 0.0;
                 s.last_move = s.last;
             }
             TrayAction::Mode(m) => s.set_mode(m),
+            TrayAction::Startup(startup) => {
+                s.settings.startup = startup;
+                s.save_settings();
+            }
+            TrayAction::Behavior(config) => {
+                if config.red && !s.settings.behavior.red {
+                    platform::request_red_access();
+                }
+                s.settings.behavior = config;
+                s.world.director.configure(config);
+                s.reset_capture_timer();
+                s.save_settings();
+            }
+            TrayAction::Scene(scene) => {
+                if !s.paused && s.settings.mode != Mode::Whip {
+                    s.reset_capture_timer();
+                    s.world.director.preview(scene);
+                }
+            }
+            TrayAction::StopPreview => s.world.director.stop_preview(),
             TrayAction::Leather(l) => {
                 s.settings.whip_leather = l;
                 s.world.set_leather(l);
@@ -204,6 +239,9 @@ impl ApplicationHandler<UserEvent> for App {
                 s.save_settings();
             }
             TrayAction::Size(v) => {
+                if v != s.settings.whip_size && s.world.creature.reacting() {
+                    s.world.creature.release(s.cursor);
+                }
                 s.settings.whip_size = v;
                 s.world.whip.set_scale(v, s.cursor);
                 s.save_settings();
@@ -212,13 +250,9 @@ impl ApplicationHandler<UserEvent> for App {
                 s.settings.whip_hotkey = hk;
                 s.save_settings();
             }
-            TrayAction::Debug(on) => {
-                s.debug = on;
-                if let Some(t) = &s.tray {
-                    t.set_debug(on);
-                }
-            }
+            TrayAction::Debug(on) => s.debug = on,
         }
+        s.update_debug_menu();
         // Любое изменение из меню показываем сразу, даже на паузе.
         s.window.request_redraw();
     }
@@ -255,12 +289,19 @@ impl ApplicationHandler<UserEvent> for App {
                 s.window.request_redraw();
                 s.next_idle_tick = now + IDLE_TICK;
             }
-            event_loop.set_control_flow(ControlFlow::WaitUntil(s.next_idle_tick));
+            event_loop.set_control_flow(ControlFlow::WaitUntil(s.next_idle_tick.min(now + INPUT_TICK)));
         }
     }
 }
 
 impl State {
+    fn update_debug_menu(&self) {
+        if let Some(tray) = &self.tray {
+            let busy = self.input.held || self.world.whip_animating() || self.world.creature.reacting();
+            tray.update_debug(self.settings.mode, self.paused, busy, self.world.director.previewing());
+        }
+    }
+
     fn frame(&mut self) {
         let now = Instant::now();
         self.track_cursor(now);
@@ -269,6 +310,7 @@ impl State {
         self.poll_hotkey();
 
         if !self.paused {
+            self.update_environment(now);
             // dt ограничен сверху, так что редкие idle-кадры не ломают аккумулятор.
             self.acc += (now - self.last).as_secs_f32().min(MAX_FRAME_DT);
             let mut score_changed = false;
@@ -279,8 +321,12 @@ impl State {
             if score_changed {
                 self.show_score();
             }
+            if self.world.spider_animating() {
+                self.last_move = now;
+            }
         }
         self.last = now;
+        self.update_debug_menu();
 
         self.list.clear();
         // Плеть видна, пока зажат хоткей; эффекты (вспышки, следы) догорают и без него.
@@ -288,7 +334,31 @@ impl State {
         self.renderer.render(&self.list);
     }
 
-    /// Активный режим: курсор двигался недавно, зажата плеть или догорают её эффекты.
+    fn reset_capture_timer(&mut self) {
+        platform::clear_red_target();
+        self.next_red = Instant::now() + RED_INTERVAL;
+    }
+
+    fn update_environment(&mut self, now: Instant) {
+        if self.settings.mode == Mode::Whip { return; }
+        let director = &mut self.world.director;
+        if now >= self.next_clock {
+            director.set_hour(platform::local_hour());
+            self.next_clock = now + Duration::from_secs(1);
+        }
+        if !director.wants_red() || self.input.held || self.world.whip.is_animating() || self.world.creature.reacting() {
+            return;
+        }
+        if let Some(point) = platform::take_red_target() {
+            director.offer_red(point);
+        }
+        if now >= self.next_red {
+            platform::request_red_target(&self.window, self.settings.behavior.red_percent);
+            self.next_red = now + RED_INTERVAL;
+        }
+    }
+
+    /// Паук продолжает двигаться и при неподвижной мыши.
     fn is_active(&self, now: Instant) -> bool {
         !self.paused
             && (now.duration_since(self.last_move) < IDLE_AFTER
@@ -329,6 +399,8 @@ impl State {
         }
         self.settings.mode = mode;
         self.world.set_mode(mode);
+        self.reset_capture_timer();
+        self.next_clock = Instant::now();
         if mode == Mode::Spider && self.input.held {
             self.input = WhipInput::default();
             platform::set_whip_capture(&self.window, false);

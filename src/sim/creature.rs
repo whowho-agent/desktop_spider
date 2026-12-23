@@ -4,6 +4,7 @@ use super::body::{smoothstep, Body};
 use super::draw::{draw_leg, flash_color};
 use super::gait::{leg_index, plan_steps};
 use super::leg::Leg;
+use super::Pose;
 use crate::config::Preset;
 use crate::render::DrawList;
 
@@ -64,7 +65,12 @@ pub struct Creature {
     /// Край экрана (из `keep_inside`); `None` — без ограничений.
     bounds: Option<(Vec2, Vec2)>,
     body: Body,
+    previous_body: Body,
+    body_offset: Vec2,
+    body_tilt: f32,
+    night: Option<f32>,
     legs: Vec<Leg>,
+    front_pair: usize,
     /// Буфер порядка шагов для `plan_steps` (без аллокаций в тике).
     order: Vec<usize>,
     mode: Mode,
@@ -102,11 +108,19 @@ impl Creature {
             }
         }
         let order = Vec::with_capacity(legs.len());
+        let front_pair = preset.legs.hip_along.iter().take(pairs).enumerate()
+            .max_by(|(_, a), (_, b)| a.total_cmp(b))
+            .map_or(0, |(pair, _)| pair);
         let rng = (body.pos.x.to_bits() ^ body.pos.y.to_bits().rotate_left(16)) | 1;
         Self {
             preset: preset.clone(),
             body,
+            previous_body: body,
+            body_offset: Vec2::ZERO,
+            body_tilt: 0.0,
+            night: None,
             legs,
+            front_pair,
             order,
             mode: Mode::Normal,
             game: false,
@@ -128,10 +142,8 @@ impl Creature {
 
     /// Смена пресета на лету: тело (позиция, курс, скорость) сохраняется, ноги пересобираются.
     pub fn set_preset(&mut self, preset: &Preset) {
-        let b = &self.body;
-        let body = Body { pos: b.pos, vel: b.vel, heading: b.heading };
         let (mode, game, flash) = (self.mode, self.game, self.flash);
-        *self = Self::with_body(preset, body);
+        *self = Self::with_body(preset, self.body);
         (self.mode, self.game, self.flash) = (mode, game, flash);
     }
 
@@ -140,6 +152,58 @@ impl Creature {
     /// Центр тела.
     pub fn position(&self) -> Vec2 {
         self.body.pos
+    }
+
+    pub fn forward(&self) -> Vec2 {
+        self.body.forward()
+    }
+
+    /// Рабочая лапка должна дотягиваться до края даже у коротконогих пресетов.
+    pub fn weaving_margin(&self) -> f32 {
+        (0.68 * self.preset.legs.segments.iter().sum::<f32>()).min(101.0)
+    }
+
+    /// Фактические концы передних лапок после решения IK.
+    pub fn forefeet(&self) -> [Vec2; 2] {
+        self.forefeet_at(1.0)
+    }
+
+    pub fn forefeet_at(&self, alpha: f32) -> [Vec2; 2] {
+        std::array::from_fn(|side| {
+            self.legs.get(2 * self.front_pair + side)
+                .map_or(self.body.pos, |leg| leg.joint_at(leg.joints.len() - 1, alpha))
+        })
+    }
+
+    /// Предыдущая поза нужна только для отрисовки между шагами физики.
+    pub fn snapshot(&mut self) {
+        self.previous_body = self.visual_body();
+        for leg in &mut self.legs {
+            leg.snapshot();
+        }
+    }
+
+    pub fn position_at(&self, alpha: f32) -> Vec2 {
+        self.previous_body.pos.lerp(self.visual_body().pos, alpha)
+    }
+
+    pub fn reacting(&self) -> bool {
+        self.mode != Mode::Normal
+    }
+
+    pub fn is_moving(&self) -> bool {
+        // При плавной остановке скорость асимптотически стремится к нулю.
+        self.body.vel.length_squared() > 1.0 || self.legs.iter().any(Leg::is_stepping)
+    }
+
+    pub fn cancel_reaction(&mut self) {
+        if self.reacting() {
+            self.body.vel = Vec2::ZERO;
+        }
+        self.mode = Mode::Normal;
+        self.hold = None;
+        self.flash = 0.0;
+        self.wiggle = 0.0;
     }
 
     /// Не выпускать тело за прямоугольник `min..max` (край экрана): позиция прижимается к краю,
@@ -305,7 +369,7 @@ impl Creature {
 
     /// Фиксированный шаг симуляции. `target` — позиция курсора.
     pub fn update(&mut self, dt: f32, target: Vec2) {
-        if dt.is_nan() || dt <= 0.0 || !target.is_finite() {
+        if !dt.is_finite() || dt <= 0.0 || !target.is_finite() {
             return;
         }
         self.track_cursor(dt, target);
@@ -356,21 +420,124 @@ impl Creature {
             }
         }
 
+        self.blend_body_pose(dt, Pose::Normal);
+        let body = self.visual_body();
         let lp = &self.preset.legs;
         if let Some((rate, amp)) = curl {
             self.wiggle += rate * dt;
             let phase = self.wiggle;
             for (i, leg) in self.legs.iter_mut().enumerate() {
                 let w = (phase + i as f32 * 1.7).sin() * amp;
-                leg.update_curled(dt, &self.body, lp, w);
+                leg.update_curled(dt, &body, lp, w);
             }
         } else {
-            // На бегстве шаги короче по времени, чтобы ноги успевали за телом.
-            let speed = self.body.vel.length();
-            let scale = if speed > bp.max_speed * 1.05 { (bp.max_speed / speed).max(0.5) } else { 1.0 };
-            plan_steps(&mut self.legs, &self.body, lp, &mut self.order);
-            for leg in &mut self.legs {
-                leg.update_scaled(dt, &self.body, lp, scale);
+            self.update_gait(dt, &body, Pose::Normal, None);
+        }
+    }
+
+    /// Шаг автономной сцены. Скорость задана в pt/с, `face` — точка в мире.
+    pub fn autonomous(&mut self, dt: f32, goal: Vec2, speed: f32, face: Vec2, pose: Pose) {
+        if !dt.is_finite() || dt <= 0.0 || !goal.is_finite() || !speed.is_finite() || !face.is_finite() {
+            return;
+        }
+        if self.reacting() {
+            self.update(dt, face);
+            return;
+        }
+        self.prev_target = None;
+        self.cursor_vel = Vec2::ZERO;
+        self.dodge_t = 0.0;
+        self.goal_timer = 0.0;
+        self.flash = (self.flash - dt / FLASH_TIME).max(0.0);
+        let bp = &self.preset.body;
+        match pose {
+            Pose::Freeze => {
+                self.body.vel = Vec2::ZERO;
+                return;
+            }
+            Pose::Hang(_) => {
+                self.body.pos = goal;
+                self.body.vel = Vec2::ZERO;
+                self.body.face(face, bp.turn_rate * dt);
+            }
+            _ if speed <= 0.0 => {
+                self.body.advance(dt, Vec2::ZERO, bp.max_accel);
+                self.body.face(face, bp.turn_rate * dt);
+            }
+            _ => {
+                let to = goal - self.body.pos;
+                let distance = to.length();
+                let braking_speed = (2.0 * bp.max_accel * (distance - 0.5).max(0.0)).sqrt();
+                let desired = to.normalize_or_zero() * speed.min(braking_speed).min(distance / dt);
+                if matches!(pose, Pose::Weave(_)) {
+                    self.body.advance(dt, desired, bp.max_accel);
+                    if self.body.pos.distance(face) > 24.0 {
+                        self.body.face(face, dt * bp.turn_rate * 0.65);
+                    }
+                } else {
+                    self.body.steer(dt, desired, bp.max_accel, bp.turn_rate, face);
+                }
+            }
+        }
+
+        self.blend_body_pose(dt, pose);
+        let body = self.visual_body();
+        match pose {
+            Pose::Night(_) | Pose::Rest(_) | Pose::Hang(_) => {
+                let lp = &self.preset.legs;
+                for (i, leg) in self.legs.iter_mut().enumerate() {
+                    let front = i / 2 == self.front_pair;
+                    let night = matches!(pose, Pose::Night(_));
+                    let reference = if night { &self.body } else { &body };
+                    if let Some(target) = pose.foot_target(leg, i, front, reference, lp) {
+                        if night && front {
+                            leg.update_gripped(dt, &body, lp, target);
+                        } else {
+                            leg.update_posed(dt, &body, lp, target);
+                        }
+                    }
+                }
+            }
+            Pose::Look(_) | Pose::Grip(_) | Pose::Weave(_) => self.update_gait(dt, &body, pose, Some(self.front_pair)),
+            _ => self.update_gait(dt, &body, pose, None),
+        }
+    }
+
+    fn blend_body_pose(&mut self, dt: f32, pose: Pose) {
+        self.night = if let Pose::Night(t) = pose { Some(t) } else { None };
+        let (mut offset, tilt) = pose.body_motion();
+        if matches!(pose, Pose::Night(_)) {
+            offset = self.body.forward() * offset.x + Vec2::Y * offset.y;
+        }
+        let mix = 1.0 - (-28.0 * dt).exp();
+        self.body_offset = self.body_offset.lerp(offset, mix);
+        self.body_tilt += (tilt - self.body_tilt) * mix;
+    }
+
+    fn visual_body(&self) -> Body {
+        Body {
+            pos: self.body.pos + self.body_offset,
+            vel: self.body.vel,
+            heading: self.body.heading + self.body_tilt,
+        }
+    }
+
+    fn update_gait(&mut self, dt: f32, body: &Body, pose: Pose, posed_pair: Option<usize>) {
+        let lp = &self.preset.legs;
+        // На быстром беге шаги короче по времени, чтобы ноги успевали за телом.
+        let speed = body.vel.length();
+        let max_speed = self.preset.body.max_speed;
+        let scale = if speed > max_speed * 1.05 { (max_speed / speed).max(0.5) } else { 1.0 };
+        plan_steps(&mut self.legs, body, lp, &mut self.order, posed_pair);
+        for (i, leg) in self.legs.iter_mut().enumerate() {
+            if let Some(target) = pose.foot_target(leg, i, Some(i / 2) == posed_pair, body, lp) {
+                if matches!(pose, Pose::Grip(_) | Pose::Weave(_)) {
+                    leg.update_gripped(dt, body, lp, target);
+                } else {
+                    leg.update_posed(dt, body, lp, target);
+                }
+            } else {
+                leg.update_scaled(dt, body, lp, scale);
             }
         }
     }
@@ -385,9 +552,9 @@ impl Creature {
     }
 
     /// Добавляет фигуры в DrawList. `debug` — рисовать цели ступней.
-    pub fn draw(&self, list: &mut DrawList, debug: bool) {
+    pub fn draw(&self, list: &mut DrawList, debug: bool, alpha: f32) {
         let p = &self.preset;
-        let b = &self.body;
+        let b = self.previous_body.interpolate(self.visual_body(), alpha);
 
         if debug {
             for leg in &self.legs {
@@ -398,7 +565,10 @@ impl Creature {
         // Вспышка попадания: резко красное, к концу — обратно в цвета пресета.
         let flash = self.flash.sqrt();
         for leg in &self.legs {
-            draw_leg(list, &leg.joints, p, flash);
+            draw_leg(list, leg, p, flash, alpha);
+        }
+        if let Some(t) = self.night {
+            super::pose::draw_gesture(list, self.forefeet_at(alpha), b.forward(), t, p.color_joint);
         }
         let color_body = flash_color(p.color_body, flash);
 
@@ -454,7 +624,7 @@ mod tests {
         assert!(d > bp.stop_radius - 5.0 && d < bp.slow_radius, "{}: d = {d}", preset.name);
         assert!(c.body.vel.length() < 15.0);
         let mut list = DrawList::default();
-        c.draw(&mut list, true);
+        c.draw(&mut list, true, 1.0);
         assert!(!list.shapes.is_empty());
     }
 
@@ -498,6 +668,99 @@ mod tests {
     }
 
     const DT: f32 = 1.0 / 120.0;
+
+    #[test]
+    fn autonomous_moves_stops_and_turns() {
+        let mut c = Creature::new(&Preset::default(), Vec2::ZERO);
+        let goal = Vec2::new(220.0, 0.0);
+        for _ in 0..360 {
+            c.autonomous(DT, goal, 140.0, goal, Pose::Normal);
+            assert!(c.body.vel.length() <= 140.01);
+            assert_legs_ok(&c);
+        }
+        assert!(c.position().distance(goal) < 1.0);
+        let face = c.position() + Vec2::Y * 100.0;
+        for _ in 0..120 {
+            c.autonomous(DT, goal, 0.0, face, Pose::Look(0.0));
+        }
+        assert!(c.forward().dot(Vec2::Y) > 0.99);
+        assert_eq!(c.body.vel, Vec2::ZERO);
+    }
+
+    #[test]
+    fn autonomous_poses_use_ik_and_freeze_the_last_frame() {
+        for segments in [vec![36.0, 38.0], vec![7.0; 14]] {
+            let p = multi_segment(segments, LegStyle::Curve, 4);
+            let mut c = Creature::new(&p, Vec2::ZERO);
+            let face = -Vec2::Y * 100.0;
+            for frame in 0..900 {
+                let t = frame as f32 * DT;
+                let (goal, pose) = if t < 5.0 {
+                    (Vec2::ZERO, Pose::Night(t))
+                } else if t < 6.0 {
+                    (Vec2::ZERO, Pose::Rest(t - 5.0))
+                } else {
+                    (Vec2::new(t.sin() * 25.0, 45.0), Pose::Hang(t - 6.0))
+                };
+                c.autonomous(DT, goal, 0.0, face, pose);
+                assert_eq!(c.position(), goal);
+                let body = c.visual_body();
+                for leg in &c.legs {
+                    assert_eq!(leg.joints[0], leg.hip(&body));
+                    for (joint, length) in leg.joints.windows(2).zip(&p.legs.segments) {
+                        assert!((joint[0].distance(joint[1]) - length).abs() < 0.01);
+                    }
+                }
+            }
+            let pos = c.position();
+            let joints = c.legs[0].joints.clone();
+            c.autonomous(DT, Vec2::ZERO, 300.0, Vec2::X, Pose::Freeze);
+            assert_eq!(c.position(), pos);
+            assert_eq!(c.legs[0].joints, joints);
+        }
+    }
+
+    #[test]
+    fn gesture_keeps_the_forefeet_together_and_the_rear_feet_planted() {
+        let mut c = Creature::new(&Preset::default(), Vec2::ZERO);
+        let mut min = f32::MAX;
+        let mut max = 0.0_f32;
+        let mut rear = Vec2::ZERO;
+        for i in 0..600 {
+            let time = DT * i as f32;
+            c.autonomous(DT, Vec2::ZERO, 0.0, -Vec2::Y * 300., Pose::Night(time));
+            if i == 115 { rear = c.legs.last().unwrap().foot; }
+            if i < 116 { continue; }
+            let [a,b] = c.forefeet();
+            assert!(a.distance(b) < 9., "forefeet at {time}: {a}, {b}");
+            let along = c.forward().dot((a+b)*0.5);
+            min = min.min(along);
+            max = max.max(along);
+            assert!(rear.distance(c.legs.last().unwrap().foot) < 0.5);
+        }
+        assert!(max-min > 60.);
+    }
+
+    #[test]
+    fn grip_follows_the_handle_and_yields_to_reaction() {
+        let mut c = Creature::new(&Preset::default(), Vec2::ZERO);
+        let face = -Vec2::Y * 100.0;
+        let mut grip = -Vec2::Y * 30.0;
+        for _ in 0..120 {
+            grip.x += 0.1;
+            c.autonomous(DT, Vec2::ZERO, 0.0, face, Pose::Grip(grip));
+        }
+        for leg in &c.legs[..2] {
+            assert!(leg.joints.last().unwrap().distance(grip) < 2.1);
+        }
+        c.grab();
+        c.hold_at(Vec2::new(40.0, 30.0));
+        c.autonomous(DT, Vec2::ZERO, 0.0, face, Pose::Hang(0.0));
+        assert_eq!(c.position(), Vec2::new(40.0, 30.0));
+        assert!(c.reacting());
+        c.cancel_reaction();
+        assert!(!c.reacting());
+    }
 
     /// Все суставы конечны, ступни в досягаемости.
     fn assert_legs_ok(c: &Creature) {
@@ -647,10 +910,10 @@ mod tests {
     fn flash_tints_colours() {
         let mut c = Creature::new(&Preset::default(), Vec2::ZERO);
         let mut plain = DrawList::default();
-        c.draw(&mut plain, false);
+        c.draw(&mut plain, false, 1.0);
         c.strike(c.position(), false);
         let mut red = DrawList::default();
-        c.draw(&mut red, false);
+        c.draw(&mut red, false, 1.0);
         assert_eq!(plain.shapes.len(), red.shapes.len());
         assert!(red.shapes.iter().zip(&plain.shapes).any(|(a, b)| a.color != b.color));
     }

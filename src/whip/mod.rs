@@ -75,6 +75,8 @@ pub struct Whip {
     since_move: f32,
     prev: WhipInput,
     cracked: bool,
+    /// Только у собственной плети паука. Цель в единицах физики.
+    guided: Option<Vec2>,
     /// Захлёст целится в паука.
     lasso: bool,
     /// Где держим пойманную цель.
@@ -105,6 +107,7 @@ impl Whip {
             since_move: 0.0,
             prev: WhipInput::default(),
             cracked: false,
+            guided: None,
             lasso: false,
             hold: cursor,
             quiet: QUIET,
@@ -138,7 +141,28 @@ impl Whip {
         }
     }
 
+    /// Прерываем также захват и фронты кнопок между режимами.
+    pub fn cancel(&mut self) {
+        self.fx.clear();
+        self.reset(self.cursor * self.scale);
+    }
+
+    pub fn grip(&self) -> Vec2 {
+        self.hand.pos(self.cursor) * self.scale
+    }
+
+    /// Автономный замах не создаёт пользовательского клика или захлёста.
+    pub fn strike_at(&mut self, target: Vec2) {
+        self.aim_at(self.grip(), target);
+        self.start_strike(false, false);
+        self.guided = Some(target / self.scale);
+    }
+
     pub fn reset(&mut self, cursor: Vec2) {
+        self.prev = WhipInput::default();
+        self.guided = None;
+        self.lasso = false;
+        self.cracked = false;
         let cursor = cursor / self.scale;
         self.hand.set_ready();
         self.hand.off = Vec2::ZERO;
@@ -206,6 +230,7 @@ impl Whip {
     }
 
     fn start_strike(&mut self, power: bool, lasso: bool) {
+        self.guided = None;
         self.hand.start_strike(power);
         self.cracked = false;
         self.lasso = lasso;
@@ -246,6 +271,21 @@ impl Whip {
         // Щелчок: кончик превысил порог скорости, когда петля развернулась.
         let power = self.hand.power;
         if self.hand.mode == Mode::Strike && !self.cracked && self.hand.t > if power { 0.04 } else { 0.15 } {
+            if let Some(goal) = self.guided {
+                // На броске доводим хлопушку до цели, сохраняя инерцию остального хлыста.
+                let u = ((self.hand.t - 0.21) / 0.09).clamp(0.0, 1.0);
+                if u > 0.0 {
+                    self.rope.guide(goal, u);
+                }
+                if u >= 1.0 {
+                    self.cracked = true;
+                    self.guided = None;
+                    let pos = goal * self.scale;
+                    self.fx.crack(pos, false);
+                    events.push(WhipEvent::Crack { pos, dir: self.rope.tip_dir(), big: false });
+                }
+                return;
+            }
             let e = self.rope.end();
             let lasso = power && self.lasso;
             let fast = self.rope.tip_speed() > if power { 1500.0 } else { 1800.0 };

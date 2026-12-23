@@ -102,6 +102,18 @@ impl Rope {
         self.p[i] = at;
     }
 
+    /// Мягкая привязка дальнего конца к цели при броске паука.
+    /// Переносим и предыдущую позицию, чтобы поправка не добавляла скорости.
+    pub fn guide(&mut self, target: Vec2, weight: f32) {
+        let delta = (target - self.end()) * weight.powi(3);
+        for i in 2..N {
+            let u = (i - 1) as f32 / (N - 2) as f32;
+            let shift = delta * (u * u);
+            self.p[i] += shift;
+            self.pp[i] += shift;
+        }
+    }
+
     pub fn end(&self) -> Vec2 {
         self.p[N - 1]
     }

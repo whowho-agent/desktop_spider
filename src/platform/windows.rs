@@ -30,7 +30,7 @@ use winit::window::{Window, WindowAttributes, WindowLevel};
 
 /// Прямоугольник виртуального рабочего стола в физических пикселях: (x, y, w, h).
 /// x/y могут быть отрицательными (монитор слева/сверху от главного).
-fn virtual_screen() -> (i32, i32, i32, i32) {
+pub(super) fn virtual_screen() -> (i32, i32, i32, i32) {
     // SAFETY: GetSystemMetrics без побочных эффектов.
     unsafe {
         (
@@ -41,6 +41,19 @@ fn virtual_screen() -> (i32, i32, i32, i32) {
         )
     }
 }
+
+pub fn local_hour() -> u8 {
+    use windows_sys::Win32::System::SystemInformation::GetLocalTime;
+
+    // SAFETY: GetLocalTime writes a valid SYSTEMTIME to the supplied pointer.
+    unsafe {
+        let mut now = std::mem::zeroed();
+        GetLocalTime(&mut now);
+        now.wHour as u8
+    }
+}
+
+pub fn request_red_access() {}
 
 fn hwnd(window: &Window) -> HWND {
     let handle = window.window_handle().expect("нет window handle");

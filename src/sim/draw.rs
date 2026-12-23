@@ -1,6 +1,7 @@
 //! Отрисовка ног по стилю: прямые сегменты, кривая Катмулла–Рома, пунктир.
 use glam::Vec2;
 
+use super::leg::Leg;
 use crate::config::{LegStyle, Preset};
 use crate::render::DrawList;
 
@@ -22,33 +23,34 @@ pub fn flash_color(c: [f32; 4], k: f32) -> [f32; 4] {
 }
 
 /// `flash` — сила красной вспышки (0 — цвета пресета).
-pub fn draw_leg(list: &mut DrawList, joints: &[Vec2], p: &Preset, flash: f32) {
-    let Some(&foot) = joints.last() else { return };
+pub fn draw_leg(list: &mut DrawList, leg: &Leg, p: &Preset, flash: f32, alpha: f32) {
+    let n = leg.joints.len();
+    let joint = |i| leg.joint_at(i, alpha);
     let lw = p.line_width;
     let color_leg = flash_color(p.color_leg, flash);
     let color_joint = flash_color(p.color_joint, flash * 0.6);
     match p.legs.style {
         LegStyle::Straight => {
-            for w in joints.windows(2) {
-                list.segment(w[0], w[1], lw, color_leg);
+            for i in 1..n {
+                list.segment(joint(i - 1), joint(i), lw, color_leg);
             }
-            for &j in &joints[1..] {
-                list.dot(j, p.joint_dot, color_joint);
+            for i in 1..n {
+                list.dot(joint(i), p.joint_dot, color_joint);
             }
         }
         LegStyle::Curve => {
-            let mut prev = joints[0];
-            for_each_curve_point(joints, |pt, frac| {
+            let mut prev = joint(0);
+            for_each_curve_point(n, joint, |pt, frac| {
                 list.segment(prev, pt, lw * taper(frac), color_leg);
                 prev = pt;
             });
         }
         LegStyle::Dotted => {
             // Идём по ломаной из сэмплов и ставим точки через равные промежутки.
-            let mut prev = joints[0];
+            let mut prev = joint(0);
             let mut next_at = DOT_SPACING * 0.5;
             let mut walked = 0.0;
-            for_each_curve_point(joints, |pt, frac| {
+            for_each_curve_point(n, joint, |pt, frac| {
                 let len = prev.distance(pt);
                 while walked + len >= next_at && len > 0.0 {
                     let c = prev.lerp(pt, (next_at - walked) / len);
@@ -61,7 +63,7 @@ pub fn draw_leg(list: &mut DrawList, joints: &[Vec2], p: &Preset, flash: f32) {
         }
     }
     if p.legs.style != LegStyle::Straight {
-        list.dot(foot, p.joint_dot, color_joint);
+        list.dot(joint(n - 1), p.joint_dot, color_joint);
     }
 }
 
@@ -71,19 +73,18 @@ fn taper(frac: f32) -> f32 {
 
 /// Сэмплы кривой Катмулла–Рома через все суставы (без первой точки);
 /// `frac` — доля пути от бедра (0) до ступни (1). Без аллокаций.
-fn for_each_curve_point(j: &[Vec2], mut f: impl FnMut(Vec2, f32)) {
-    let n = j.len();
+fn for_each_curve_point(n: usize, joint: impl Fn(usize) -> Vec2, mut f: impl FnMut(Vec2, f32)) {
     if n < 2 {
         return;
     }
     // Фантомные концы: отражение соседнего сустава.
     let at = |i: isize| -> Vec2 {
         if i < 0 {
-            j[0] * 2.0 - j[1]
+            joint(0) * 2.0 - joint(1)
         } else if i as usize >= n {
-            j[n - 1] * 2.0 - j[n - 2]
+            joint(n - 1) * 2.0 - joint(n - 2)
         } else {
-            j[i as usize]
+            joint(i as usize)
         }
     };
     let total = ((n - 1) * CURVE_SAMPLES) as f32;
@@ -114,7 +115,7 @@ mod tests {
     fn curve_passes_through_joints() {
         let j = [Vec2::ZERO, Vec2::new(10.0, 5.0), Vec2::new(20.0, 0.0)];
         let mut pts = Vec::new();
-        for_each_curve_point(&j, |p, frac| pts.push((p, frac)));
+        for_each_curve_point(j.len(), |i| j[i], |p, frac| pts.push((p, frac)));
         assert_eq!(pts.len(), 2 * CURVE_SAMPLES);
         assert!(pts[CURVE_SAMPLES - 1].0.distance(j[1]) < 1e-4);
         assert!(pts.last().unwrap().0.distance(j[2]) < 1e-4);

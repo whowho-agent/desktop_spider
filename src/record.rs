@@ -1,4 +1,4 @@
-//! Запись демо-роликов без окна: `desktop_spider --record <spider|game|whip> <out.rgba>`.
+//! Запись демо-роликов без окна: `desktop_spider --record <spider|game|whip|living|weave|night> <out.rgba>`.
 //! Сценарий задаёт курсор и кнопки по времени (и может смотреть, где паук), мир — тот же `World`,
 //! что в приложении. Кадры пишутся сырыми RGBA (straight alpha) подряд; ffmpeg кладёт их на фон
 //! и собирает GIF (`scripts/gifs.sh`).
@@ -10,7 +10,7 @@ use glam::Vec2;
 use crate::config::{self, Preset};
 use crate::input::WhipInput;
 use crate::render::{DrawList, Renderer};
-use crate::settings::{Leather, LightSide, Mode};
+use crate::settings::{Leather, LightSide, Mode, Scene};
 use crate::world::World;
 
 /// Кадр в логических точках; рендер ×SCALE пикселей.
@@ -26,7 +26,7 @@ pub const APP_RECT: (f32, f32, f32, f32) = (537.5, 112.5, 375.0, 350.0);
 
 pub fn run(args: &[String]) -> Result<(), String> {
     let [mode, out] = args else {
-        return Err("использование: desktop_spider --record <spider|game|whip> <out.rgba>".into());
+        return Err("использование: desktop_spider --record <spider|game|whip|living|weave|night> <out.rgba>".into());
     };
     let preset = config::load_preset("spider").unwrap_or_else(|_| Preset::default());
     let mut sc = Scenario::new(mode)?;
@@ -39,20 +39,44 @@ pub fn run(args: &[String]) -> Result<(), String> {
         world.creature.set_game(sc.mode == Mode::Game);
     }
 
-    let (pw, ph) = ((W as f64 * SCALE) as u32, (H as f64 * SCALE) as u32);
-    let mut renderer = Renderer::headless(pw, ph, SCALE);
+    // Крупный план левого верхнего угла. Симуляция и размер рабочего стола те же.
+    let (pw, ph, scale, fps) = match mode.as_str() {
+        "night" => {
+            world.director.preview(Scene::Night);
+            (960, 960, 2.45, 40)
+        }
+        "weave" => {
+            world.director.preview(Scene::Corner);
+            (960, 960, 2.1, 40)
+        }
+        _ => ((W as f64 * SCALE) as u32, (H as f64 * SCALE) as u32, SCALE, FPS),
+    };
+    let mut renderer = Renderer::headless(pw, ph, scale);
     renderer.set_lighting(LightSide::Left.dir(), 0.5);
     let mut file = std::fs::File::create(out).map_err(|e| format!("{out}: {e}"))?;
     let mut list = DrawList::default();
 
-    let frames = (sc.secs * FPS as f32) as u32;
-    let steps_per_frame = (1.0 / FPS as f32 / STEP).round() as u32;
+    let frames = (sc.secs * fps as f32) as u32;
+    let steps_per_frame = (1.0 / fps as f32 / STEP).round() as u32;
     let mut t = 0.0f32;
     let mut cursor = start;
     let mut input = WhipInput::default();
     let mut prev_spider = world.creature.position();
+    // Те же команды, что в отладочном меню. Курсор неподвижен, цель синтетическая.
+    let mut previews = [
+        (0.0, Scene::Walk),
+        (2.5, Scene::Bridge),
+        (7.5, Scene::Corner),
+        (32.0, Scene::Descend),
+        (39.5, Scene::Hunt),
+        (47.0, Scene::Night),
+    ].into_iter().peekable();
     for _ in 0..frames {
         for _ in 0..steps_per_frame {
+            if mode == "living" && previews.peek().is_some_and(|(start, _)| t >= *start) {
+                let (_, scene) = previews.next().unwrap();
+                world.director.preview(scene);
+            }
             let spider = (sc.mode == Mode::Game).then(|| world.creature.position());
             // Упреждение: где паук будет к щелчку (≈ 0,28 с).
             let lead = spider.map(|p| p + (p - prev_spider) / STEP * 0.4);
@@ -88,10 +112,10 @@ pub fn run(args: &[String]) -> Result<(), String> {
         let rgba = renderer.render_to_rgba(&list);
         file.write_all(&rgba).map_err(|e| e.to_string())?;
     }
-    let s = SCALE as f32;
+    let s = scale as f32;
     let (ax, ay, aw, ah) = APP_RECT;
     println!(
-        "{pw} {ph} {FPS} {frames} {} {} {} {} hits={} strikes={}",
+        "{pw} {ph} {fps} {frames} {} {} {} {} hits={} strikes={}",
         (ax * s) as u32, (ay * s) as u32, (aw * s) as u32, (ah * s) as u32, world.hits, world.strikes
     );
     Ok(())
@@ -137,7 +161,7 @@ impl Path {
                 break;
             }
             let u = ((t - t0) / dur).clamp(0.0, 1.0);
-            p = from.lerp(to, u * u * (3.0 - 2.0 * u));
+            p = if from == to { from } else { from.lerp(to, u * u * (3.0 - 2.0 * u)) };
         }
         p
     }
@@ -179,6 +203,28 @@ const CRACK_DIST: f32 = 205.0;
 impl Scenario {
     fn new(mode: &str) -> Result<Self, String> {
         Ok(match mode {
+            "night" | "weave" => Self {
+                mode: Mode::Spider,
+                leather: Leather::Natural,
+                secs: if mode == "night" { 10.1 } else { 23.0 },
+                spider_start: Vec2::new(246.0, 217.0),
+                path: Path::new(Vec2::new(850.0, 520.0), &[(0.0, 1.0, (850.0, 520.0))]),
+                held: (f32::MAX, f32::MAX),
+                acts: vec![],
+                aims: vec![],
+                flick: Vec2::ZERO,
+            },
+            "living" => Self {
+                mode: Mode::Spider,
+                leather: Leather::Cognac,
+                secs: 60.0,
+                spider_start: Vec2::new(490.0, 340.0),
+                path: Path::new(Vec2::new(60.0, 520.0), &[(0.0, 1.0, (60.0, 520.0))]),
+                held: (f32::MAX, f32::MAX),
+                acts: vec![],
+                aims: vec![],
+                flick: Vec2::ZERO,
+            },
             "spider" => Self {
                 mode: Mode::Spider,
                 leather: Leather::Natural,

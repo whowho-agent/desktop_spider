@@ -25,6 +25,9 @@ mod windows;
 #[cfg(windows)]
 pub use self::windows::*;
 
+mod red;
+pub use red::{clear_red_target, request_red_target, take_red_target};
+
 #[cfg(not(any(target_os = "macos", windows)))]
 compile_error!("поддерживаются только macOS и Windows");
 

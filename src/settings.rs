@@ -45,6 +45,111 @@ impl Mode {
     }
 }
 
+/// Политика выбора режима при запуске.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Startup {
+    Spider,
+    Game,
+    #[default]
+    Whip,
+    Last,
+}
+
+impl Startup {
+    pub fn resolve(self, last: Mode) -> Mode {
+        match self {
+            Self::Spider => Mode::Spider,
+            Self::Game => Mode::Game,
+            Self::Whip => Mode::Whip,
+            Self::Last => last,
+        }
+    }
+
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Last => "last",
+            _ => self.resolve(Mode::default()).as_str(),
+        }
+    }
+
+    fn parse(s: &str) -> Option<Self> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "spider" => Some(Self::Spider),
+            "game" => Some(Self::Game),
+            "whip" => Some(Self::Whip),
+            "last" => Some(Self::Last),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Frequency {
+    Low,
+    #[default]
+    Medium,
+    High,
+}
+
+impl Frequency {
+    pub fn multiplier(self) -> f32 {
+        match self {
+            Self::Low => 0.5,
+            Self::Medium => 1.0,
+            Self::High => 2.0,
+        }
+    }
+
+    fn parse(s: &str) -> Option<Self> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "low" => Some(Self::Low),
+            "medium" => Some(Self::Medium),
+            "high" => Some(Self::High),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Scene {
+    Walk,
+    Trail,
+    Bridge,
+    Corner,
+    Descend,
+    Hang,
+    Night,
+    Hunt,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize)]
+pub struct Behavior {
+    pub walk: bool,
+    pub walk_after: u32,
+    pub webs: bool,
+    pub web_after: u32,
+    pub red: bool,
+    pub red_percent: u32,
+    pub night: bool,
+    pub frequency: Frequency,
+}
+
+impl Default for Behavior {
+    fn default() -> Self {
+        Self {
+            walk: true,
+            walk_after: 60,
+            webs: true,
+            web_after: 180,
+            red: false,
+            red_percent: 8,
+            night: true,
+            frequency: Frequency::default(),
+        }
+    }
+}
+
 /// Тон кожи плети. Палитра строится из базового цвета (`whip::skin::palette`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
 pub enum Leather {
@@ -319,7 +424,10 @@ pub const WHIP_GLOSS: [(f32, &str); 5] =
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct Settings {
+    /// Последний использованный режим, независимо от стартовой политики.
     pub mode: Mode,
+    pub startup: Startup,
+    pub behavior: Behavior,
     /// Множитель размера плети, `WHIP_SIZE_MIN..=WHIP_SIZE_MAX`.
     pub whip_size: f32,
     /// Тон кожи (старый ключ `whip_skin` читается как natural / black).
@@ -336,6 +444,8 @@ impl Default for Settings {
     fn default() -> Self {
         Self {
             mode: Mode::default(),
+            startup: Startup::default(),
+            behavior: Behavior::default(),
             whip_size: 1.0,
             whip_leather: Leather::default(),
             whip_light: LightSide::default(),
@@ -350,12 +460,15 @@ impl Default for Settings {
 #[derive(serde::Serialize)]
 struct RawOut<'a> {
     mode: &'a str,
+    startup: &'a str,
     whip_size: f32,
     whip_leather: String,
     whip_light: &'a str,
     whip_gloss: f32,
     whip_hotkey: String,
     preset: &'a str,
+    #[serde(flatten)]
+    behavior: Behavior,
 }
 
 impl Settings {
@@ -406,7 +519,33 @@ impl Settings {
         let mut legacy_leather = None;
         let mut leather_seen = false;
         for (k, v) in &table {
-            // Числовые поля; остальные — строки.
+            let flag = match k.as_str() {
+                "walk" => Some(&mut s.behavior.walk),
+                "webs" => Some(&mut s.behavior.webs),
+                "red" => Some(&mut s.behavior.red),
+                "night" => Some(&mut s.behavior.night),
+                _ => None,
+            };
+            if let Some(flag) = flag {
+                match v.as_bool() {
+                    Some(on) => *flag = on,
+                    None => eprintln!("settings: {origin}: {k} должен быть true или false, игнорирую"),
+                }
+                continue;
+            }
+            let integer = match k.as_str() {
+                "walk_after" => Some((&mut s.behavior.walk_after, u32::MAX)),
+                "web_after" => Some((&mut s.behavior.web_after, u32::MAX)),
+                "red_percent" => Some((&mut s.behavior.red_percent, 100)),
+                _ => None,
+            };
+            if let Some((dst, max)) = integer {
+                match v.as_integer() {
+                    Some(n) if (1..=i64::from(max)).contains(&n) => *dst = n as u32,
+                    _ => eprintln!("settings: {origin}: {k} должен быть целым числом от 1 до {max}, игнорирую"),
+                }
+                continue;
+            }
             if k == "whip_size" || k == "whip_gloss" {
                 let (min, max, dst) = if k == "whip_size" {
                     (WHIP_SIZE_MIN, WHIP_SIZE_MAX, &mut s.whip_size)
@@ -433,6 +572,14 @@ impl Settings {
                 "mode" => match Mode::parse(val) {
                     Some(m) => s.mode = m,
                     None => eprintln!("settings: {origin}: mode = {val:?} — ожидаю spider|game|whip"),
+                },
+                "startup" => match Startup::parse(val) {
+                    Some(startup) => s.startup = startup,
+                    None => eprintln!("settings: {origin}: startup = {val:?} — ожидаю spider|game|whip|last"),
+                },
+                "frequency" => match Frequency::parse(val) {
+                    Some(frequency) => s.behavior.frequency = frequency,
+                    None => eprintln!("settings: {origin}: frequency = {val:?} — ожидаю low|medium|high"),
                 },
                 "whip_leather" => {
                     leather_seen = true;
@@ -470,12 +617,14 @@ impl Settings {
     pub fn to_toml(&self) -> String {
         let raw = RawOut {
             mode: self.mode.as_str(),
+            startup: self.startup.as_str(),
             whip_size: self.whip_size,
             whip_leather: self.whip_leather.as_str().into_owned(),
             whip_light: self.whip_light.as_str(),
             whip_gloss: self.whip_gloss,
             whip_hotkey: self.whip_hotkey.to_string(),
             preset: &self.preset,
+            behavior: self.behavior,
         };
         toml::to_string(&raw).expect("settings serialize")
     }
@@ -529,6 +678,17 @@ mod tests {
     fn roundtrip() {
         let s = Settings {
             mode: Mode::Game,
+            startup: Startup::Last,
+            behavior: Behavior {
+                walk: false,
+                walk_after: 90,
+                webs: false,
+                web_after: 240,
+                red: true,
+                red_percent: 12,
+                night: false,
+                frequency: Frequency::High,
+            },
             whip_size: 1.4,
             whip_leather: Leather::Burgundy,
             whip_light: LightSide::Right,
@@ -540,6 +700,11 @@ mod tests {
         let p = dir.join("sub/config.toml");
         s.save_to(&p).unwrap();
         assert_eq!(Settings::load_from(&p), s);
+        let out: toml::Table = toml::from_str(&s.to_toml()).unwrap();
+        assert_eq!(out["startup"].as_str(), Some("last"));
+        assert_eq!(out["walk_after"].as_integer(), Some(90));
+        assert_eq!(out["frequency"].as_str(), Some("high"));
+        assert!(!out.contains_key("behavior"));
         // Перезапись поверх существующего файла.
         let s2 = Settings { mode: Mode::Whip, whip_leather: Leather::Custom([0x12, 0xab, 0xff]), ..s };
         s2.save_to(&p).unwrap();
@@ -551,7 +716,62 @@ mod tests {
     #[test]
     fn missing_file_is_default() {
         let p = tmp_dir("missing").join("config.toml");
-        assert_eq!(Settings::load_from(&p), Settings::default());
+        let s = Settings::load_from(&p);
+        assert_eq!(s, Settings::default());
+        assert_eq!(s.startup.resolve(s.mode), Mode::Whip);
+        assert_eq!(s.behavior, Behavior {
+            walk: true,
+            walk_after: 60,
+            webs: true,
+            web_after: 180,
+            red: false,
+            red_percent: 8,
+            night: true,
+            frequency: Frequency::Medium,
+        });
+    }
+
+    #[test]
+    fn startup_policy_is_independent_from_last_mode() {
+        let legacy = Settings::from_toml("mode = 'game'\nwhip_skin = 'black'", "test");
+        assert_eq!(legacy.mode, Mode::Game);
+        assert_eq!(legacy.startup.resolve(legacy.mode), Mode::Whip);
+        assert_eq!(legacy.whip_leather, Leather::Black);
+
+        for (policy, startup, expected) in [
+            ("spider", Startup::Spider, Mode::Spider),
+            ("game", Startup::Game, Mode::Game),
+            ("whip", Startup::Whip, Mode::Whip),
+            ("LAST", Startup::Last, Mode::Game),
+        ] {
+            let s = Settings::from_toml(&format!("mode = 'game'\nstartup = '{policy}'"), "test");
+            assert_eq!(s.startup, startup);
+            assert_eq!(s.startup.resolve(s.mode), expected);
+            assert_eq!(s.mode, Mode::Game);
+        }
+    }
+
+    #[test]
+    fn malformed_behavior_fields_keep_individual_defaults() {
+        let s = Settings::from_toml(
+            r#"
+                startup = "dance"
+                walk = "yes"
+                walk_after = -1
+                webs = false
+                web_after = 4294967296
+                red = true
+                red_percent = 101
+                night = 0
+                frequency = "rare"
+            "#,
+            "test",
+        );
+        assert_eq!(s.startup, Startup::Whip);
+        assert_eq!(s.behavior, Behavior { webs: false, red: true, ..Behavior::default() });
+        assert_eq!(Frequency::Low.multiplier(), 0.5);
+        assert_eq!(Frequency::Medium.multiplier(), 1.0);
+        assert_eq!(Frequency::High.multiplier(), 2.0);
     }
 
     #[test]
